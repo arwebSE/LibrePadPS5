@@ -44,6 +44,7 @@ extern int32_t sceUserServiceGetUserName(int32_t user, char *name, size_t size);
 #endif
 
 static int server = -1;
+static int listen_port;
 static pthread_t thread;
 static atomic_int running;
 
@@ -517,17 +518,61 @@ static void handle(int fd)
     } else reply(fd, 400, "application/json", "{\"message\":\"Unknown request\"}");
 }
 
+/* A listening socket on port, or -1. */
+static int open_listener(int port)
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) return -1;
+    int reuse = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    struct sockaddr_in address = {0};
+    address.sin_family = AF_INET;
+    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_port = htons((uint16_t)port);
+    if (bind(fd, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(fd, 4) != 0) {
+        close(fd);
+        return -1;
+    }
+    return fd;
+}
+
+/* A wake from rest mode (or any network change) resets every listening
+ * socket: select() then reports the dead socket readable at once and accept()
+ * fails with the PS5's errno 163, so a loop that only retries spins a CPU core
+ * and the dashboard never answers again. On an unexpected error, close the
+ * listener and open it again, once a second until that works. */
 static void *worker(void *arg)
 {
     (void)arg;
+    int reopening = 0;
     while (running) {
+        if (server < 0) {
+            server = open_listener(listen_port);
+            if (server < 0) {
+                if (!reopening) log_line("Dashboard listener lost; reopening port %d once a second", listen_port);
+                reopening = 1;
+                usleep(1000000);
+                continue;
+            }
+            log_line("LibrePadPS5 dashboard listening on port %d again", listen_port);
+            reopening = 0;
+        }
         fd_set reads;
         FD_ZERO(&reads);
         FD_SET(server, &reads);
         struct timeval wait = {0, 100000};
-        if (select(server + 1, &reads, NULL, NULL, &wait) <= 0) continue;
-        int fd = accept(server, NULL, NULL);
-        if (fd < 0) continue;
+        int ready = select(server + 1, &reads, NULL, NULL, &wait);
+        if (ready == 0 || (ready < 0 && errno == EINTR)) continue;
+        int fd = ready > 0 ? accept(server, NULL, NULL) : -1;
+        if (fd < 0) {
+            int e = errno;
+            if (ready > 0 && (e == EINTR || e == EAGAIN || e == EWOULDBLOCK || e == ECONNABORTED)) continue;
+            log_line("Dashboard %s failed (errno %d); reopening the listener", ready < 0 ? "select" : "accept", e);
+            close(server);
+            server = -1;
+            usleep(1000000);
+            continue;
+        }
         struct timeval timeout = {0, 500000};
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
@@ -539,19 +584,9 @@ static void *worker(void *arg)
 
 int librepad_web_init(int port)
 {
-    server = socket(AF_INET, SOCK_STREAM, 0);
+    listen_port = port;
+    server = open_listener(port);
     if (server < 0) return 0;
-    int reuse = 1;
-    setsockopt(server, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-    struct sockaddr_in address = {0};
-    address.sin_family = AF_INET;
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
-    address.sin_port = htons((uint16_t)port);
-    if (bind(server, (struct sockaddr *)&address, sizeof(address)) != 0 || listen(server, 4) != 0) {
-        close(server);
-        server = -1;
-        return 0;
-    }
     running = 1;
     if (pthread_create(&thread, NULL, worker, NULL) != 0) {
         running = 0;
@@ -565,9 +600,9 @@ int librepad_web_init(int port)
 
 void librepad_web_cleanup(void)
 {
-    if (server < 0) return;
+    if (!running) return;
     running = 0;
     pthread_join(thread, NULL);
-    close(server);
+    if (server >= 0) close(server);
     server = -1;
 }
